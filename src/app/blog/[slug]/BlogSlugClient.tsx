@@ -1,10 +1,11 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabase";
+import { sanitizeHtml } from "@/lib/sanitizeHtml";
 import BlogLoader from "@/components/blog/BlogLoader";
 import { blobatarUri } from "blobatar/uri";
 import styles from "./singleBlog.module.css";
@@ -127,6 +128,14 @@ export default function BlogSlugClient({ slug }: BlogSlugClientProps) {
   // Copy share feedback
   const [copiedLink, setCopiedLink] = useState(false);
 
+  // Blog content is admin-authored rich-text HTML. Never render it raw:
+  // sanitize it first so a stored <script> / event handler cannot run in
+  // visitors' browsers. Applies to SAMPLE_POST too, for consistency.
+  const sanitizedContent = useMemo(
+    () => sanitizeHtml(blog?.content ?? ""),
+    [blog?.content],
+  );
+
   useEffect(() => {
     const fetchBlogDetails = async () => {
       setLoading(true);
@@ -173,12 +182,14 @@ export default function BlogSlugClient({ slug }: BlogSlugClientProps) {
           setBlog(blogData);
           setLikesCount(blogData.likes_count || 0);
 
-          // Increment view count in Supabase asynchronously
+          // Increment view count via the SECURITY DEFINER RPC. Direct
+          // UPDATE on blogs is admin-only (see supabase_blogs_schema.sql),
+          // so a client-side update here would fail for visitors.
           supabase
-            .from("blogs")
-            .update({ views_count: (blogData.views_count || 0) + 1 })
-            .eq("id", blogData.id)
-            .then();
+            .rpc("increment_blog_views", { p_blog_id: blogData.id })
+            .then(({ error: rpcError }) => {
+              if (rpcError) console.error("Increment blog views error:", rpcError);
+            });
 
           // Fetch Comments
           const { data: commentsData } = await supabase
@@ -247,7 +258,9 @@ export default function BlogSlugClient({ slug }: BlogSlugClientProps) {
             .eq("blog_id", blog.id)
             .eq("user_id", user.id);
         }
-        await supabase.from("blogs").update({ likes_count: newCount }).eq("id", blog.id);
+        // likes_count is maintained by a database trigger on blog_likes
+        // (see supabase_blogs_schema.sql); do not update blogs directly —
+        // direct UPDATE is admin-only and would let any user rewrite counts.
       } catch (err) {
         console.error("Like toggle error:", err);
       }
@@ -326,10 +339,9 @@ export default function BlogSlugClient({ slug }: BlogSlugClientProps) {
           setComments((prev) => [...prev, newCommentObj]);
         }
 
-        await supabase
-          .from("blogs")
-          .update({ comments_count: (blog.comments_count || 0) + 1 })
-          .eq("id", blog.id);
+        // comments_count is maintained by a database trigger on
+        // blog_comments (see supabase_blogs_schema.sql); do not update
+        // blogs directly.
       } else {
         setComments((prev) => [...prev, newCommentObj]);
       }
@@ -513,7 +525,7 @@ export default function BlogSlugClient({ slug }: BlogSlugClientProps) {
         <div className={`${styles.articleCard} metro-animate-slide-up metro-delay-300`}>
           <article
             className={styles.articleBody}
-            dangerouslySetInnerHTML={{ __html: blog.content }}
+            dangerouslySetInnerHTML={{ __html: sanitizedContent }}
           />
 
           {/* Tags List */}

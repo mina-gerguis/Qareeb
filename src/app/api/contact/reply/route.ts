@@ -1,6 +1,7 @@
 ﻿import { NextResponse } from 'next/server';
 import nodemailer from 'nodemailer';
 import { supabase } from '@/lib/supabase';
+import { getClientIp, recordIpAttempt } from '@/lib/ipRateLimit';
 
 const escapeHtml = (str: string = "") =>
   String(str)
@@ -17,33 +18,45 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export async function POST(request: Request) {
   try {
-    // 1. Authorization check: Ensure requester is an authenticated Admin
+    // 1. Authorization check: ensure requester is an authenticated Admin.
+    // SECURITY FIX: the previous code only required a token in
+    // production, and skipped the check entirely when Supabase was
+    // unconfigured — so in development (or a misconfigured deploy) this
+    // endpoint sent arbitrary email via the app's SMTP account. The
+    // check now applies in every environment and fails closed.
+    const clientIp = getClientIp(request);
+    const rateLimit = recordIpAttempt(clientIp, 'contact-reply', 10, 10 * 60 * 1000);
+    if (rateLimit.blocked) {
+      return NextResponse.json({ error: 'تم تجاوز الحد الأقصى لإرسال الردود مؤقتاً' }, { status: 429 });
+    }
+
     const authHeader = request.headers.get('authorization') || '';
     const token = authHeader.replace(/^Bearer\s+/i, '').trim();
 
-    if (!token && process.env.NODE_ENV === 'production') {
+    if (!token) {
       return NextResponse.json({ error: 'غير مصرح بالوصول: يتطلب تسجيل دخول مسؤول' }, { status: 401 });
     }
+    if (!supabase) {
+      return NextResponse.json({ error: 'لم يتم تكوين إعدادات قاعدة البيانات بعد.' }, { status: 500 });
+    }
 
-    if (token && supabase) {
-      const { data: { user }, error: authError } = await supabase.auth.getUser(token);
-      if (authError || !user) {
-        return NextResponse.json({ error: 'جلسة المستخدم غير صالحة' }, { status: 401 });
-      }
+    const { data: { user }, error: authError } = await supabase.auth.getUser(token);
+    if (authError || !user) {
+      return NextResponse.json({ error: 'جلسة المستخدم غير صالحة' }, { status: 401 });
+    }
 
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('is_admin')
-        .eq('id', user.id)
-        .maybeSingle();
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('is_admin')
+      .eq('id', user.id)
+      .maybeSingle();
 
-      if (!profile?.is_admin) {
-        return NextResponse.json({ error: 'غير مصرح لك: هذه العملية مخصصة للمسؤولين فقط' }, { status: 403 });
-      }
+    if (!profile?.is_admin) {
+      return NextResponse.json({ error: 'غير مصرح لك: هذه العملية مخصصة للمسؤولين فقط' }, { status: 403 });
     }
 
     // 2. Server-Side Validation of Form Fields
-    const { toEmail, toName, originalMessage, replyText } = await request.json();
+    const { toEmail, toName, originalMessage, replyText } = await request.json().catch(() => ({}));
 
     if (!toEmail || !toName || !replyText) {
       return NextResponse.json({ error: 'جميع الحقول الأساسية مطلوبة' }, { status: 400 });
@@ -59,6 +72,10 @@ export async function POST(request: Request) {
 
     if (typeof replyText !== 'string' || replyText.trim().length === 0 || replyText.length > 5000) {
       return NextResponse.json({ error: 'نص الرد غير صالح أو يتجاوز الحد المسموح (5000 حرف)' }, { status: 400 });
+    }
+
+    if (originalMessage !== undefined && (typeof originalMessage !== 'string' || originalMessage.length > 5000)) {
+      return NextResponse.json({ error: 'نص الرسالة الأصلية غير صالح أو يتجاوز الحد المسموح (5000 حرف)' }, { status: 400 });
     }
 
     const smtpUser = process.env.SMTP_USER;

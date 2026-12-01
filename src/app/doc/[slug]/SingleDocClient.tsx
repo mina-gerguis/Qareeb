@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useAuth } from "@/context/AuthContext";
 import type { SiteDoc } from "@/types/doc";
 import { DOC_TYPE_META, ROADMAP_STATUS_META, formatDocDate } from "@/lib/docs";
+import { sanitizeHtml } from "@/lib/sanitizeHtml";
 import styles from "./singleDoc.module.css";
 import {
   ArrowRight,
@@ -89,8 +90,12 @@ export default function SingleDocClient({
     const headings: TocHeading[] = [];
     let counter = 0;
 
+    // Sanitize before any HTML processing: doc content is admin-authored
+    // rich text and must never reach dangerouslySetInnerHTML raw.
+    const cleanContent = sanitizeHtml(doc.content);
+
     // Replace all h1, h2, h3 tags
-    const transformed = doc.content.replace(
+    const transformed = cleanContent.replace(
       /<(h[1-3])([^>]*)>([\s\S]*?)<\/\1>/gi,
       (fullMatch, tag, attrs, innerHtml) => {
         counter++;
@@ -100,10 +105,12 @@ export default function SingleDocClient({
 
         const level = parseInt(tag.charAt(1), 10);
 
-        // Check if an id is already in the tag
+        // Check if an id is already in the tag. Only keep safe ids;
+        // anything else could break out of the attribute or the TOC link.
         const existingIdMatch = attrs.match(/id=["']([^"']+)["']/i);
-        const headingId = existingIdMatch
-          ? existingIdMatch[1]
+        const rawId = existingIdMatch ? existingIdMatch[1] : "";
+        const headingId = /^[A-Za-z][A-Za-z0-9_-]*$/.test(rawId)
+          ? rawId
           : `section-${counter}`;
 
         headings.push({
@@ -112,15 +119,23 @@ export default function SingleDocClient({
           level,
         });
 
-        if (existingIdMatch) {
+        if (existingIdMatch && rawId === headingId) {
           return fullMatch;
         }
 
-        return `<${tag} id="${headingId}"${attrs}>${innerHtml}</${tag}>`;
+        // Drop any pre-existing (unsafe) id attribute before injecting
+        // the generated one, so the same heading cannot end up with two ids.
+        const attrsWithoutId = attrs.replace(
+          /\s+id=["'][^"']*["']/i,
+          "",
+        );
+        return `<${tag} id="${headingId}"${attrsWithoutId}>${innerHtml}</${tag}>`;
       }
     );
 
-    return { processedHtml: transformed, tocHeadings: headings };
+    // Sanitize again after injection: the injected ids/attributes are the
+    // only markup added after the first pass.
+    return { processedHtml: sanitizeHtml(transformed), tocHeadings: headings };
   }, [doc.content]);
 
   // 2. Active Section Scroll Spy
