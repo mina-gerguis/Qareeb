@@ -5,11 +5,37 @@ interface RateLimitRecord {
   blocked: boolean;
 }
 
-// Global in-memory map to store IP attempt records across requests
+// Global in-memory map to store IP attempt records across requests.
+//
+// LIMITATION (do not rely on this alone in production): on serverless
+// platforms such as Vercel each function instance has its own memory,
+// so counters do not survive cold starts and are not shared across
+// instances — an attacker can get a fresh budget per instance. Treat
+// this as defense-in-depth only. For real enforcement, move rate
+// limiting to a shared store (e.g. Upstash Redis) or the platform's
+// firewall/WAF. The pruning below only bounds memory growth; it does
+// not fix the shared-state problem.
 const rateLimitStore = new Map<string, RateLimitRecord>();
 
 const MAX_ATTEMPTS = 3;
 const WINDOW_MS = 24 * 60 * 60 * 1000; // 24-hour window
+const MAX_ENTRIES = 10_000;
+
+/** Drop expired records and, if still over capacity, the oldest ones. */
+function pruneStore(now: number, windowMs: number): void {
+  for (const [key, record] of rateLimitStore) {
+    if (now - record.firstAttemptAt > windowMs) rateLimitStore.delete(key);
+  }
+  if (rateLimitStore.size > MAX_ENTRIES) {
+    const excess = rateLimitStore.size - MAX_ENTRIES;
+    const keys = rateLimitStore.keys();
+    for (let i = 0; i < excess; i += 1) {
+      const next = keys.next();
+      if (next.done) break;
+      rateLimitStore.delete(next.value);
+    }
+  }
+}
 
 /**
  * Extracts the client's public IP address from standard request headers.
@@ -73,6 +99,7 @@ export function recordIpAttempt(
 ): { blocked: boolean; count: number; remaining: number; resetInMs: number } {
   const storeKey = `${keyPrefix}:${ip}`;
   const now = Date.now();
+  pruneStore(now, windowMs);
   let record = rateLimitStore.get(storeKey);
 
   if (!record || now - record.firstAttemptAt > windowMs) {

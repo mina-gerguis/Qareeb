@@ -1,23 +1,20 @@
 import { NextResponse } from 'next/server';
-import crypto from 'crypto';
 import { getClientIp, recordIpAttempt, resetIpRateLimit } from '@/lib/ipRateLimit';
+import {
+  computeOtpHash,
+  computeVerificationToken,
+  getOtpSecret,
+  timingSafeHexEqual,
+} from '@/lib/otp';
 
-// Secure retrieval of secret for HMAC hashing - no weak hardcoded fallback in production
-function getOtpSecret(): string {
-  const secret = process.env.OTP_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!secret) {
-    if (process.env.NODE_ENV === 'development') {
-      return 'cairo-map-dev-temporary-secret-key-for-local-testing';
-    }
-    throw new Error('Missing server secret configuration (OTP_SECRET or SUPABASE_SERVICE_ROLE_KEY)');
-  }
-  return secret;
-}
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export async function POST(request: Request) {
   try {
     const clientIp = getClientIp(request);
-    // Rate limit: max 5 failed attempts per 15-minute window
+    // Rate limit: max 5 attempts per 15-minute window. Note: this counts
+    // every attempt (the previous "failed attempts only" comment was
+    // inaccurate — the counter is incremented before verification).
     const rateLimit = recordIpAttempt(clientIp, 'otp-verify', 5, 15 * 60 * 1000);
     if (rateLimit.blocked) {
       return NextResponse.json(
@@ -26,15 +23,34 @@ export async function POST(request: Request) {
       );
     }
 
-    const { email, otp, hash, expiresAt } = await request.json();
+    const { email, otp, hash, expiresAt } = await request.json().catch(() => ({}));
 
-    if (!email || !otp || !hash || !expiresAt) {
+    if (
+      !email ||
+      typeof email !== 'string' ||
+      email.length > 254 ||
+      !EMAIL_REGEX.test(email.trim()) ||
+      !otp ||
+      typeof hash !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(hash)
+    ) {
       return NextResponse.json({ error: 'جميع الحقول مطلوبة لإتمام التحقق' }, { status: 400 });
     }
 
-    // Check expiry
-    const expiryTimestamp = parseInt(expiresAt, 10);
-    if (isNaN(expiryTimestamp) || Date.now() > expiryTimestamp) {
+    const normalizedEmail = email.toLowerCase().trim();
+    const normalizedOtp = String(otp).trim();
+    if (!/^\d{6}$/.test(normalizedOtp)) {
+      return NextResponse.json({ error: 'رمز التحقق غير صحيح، يرجى التأكد وإعادة المحاولة' }, { status: 400 });
+    }
+
+    // Expiry is bound into the HMAC hash, but still validate it here:
+    // reject expired codes and absurd far-future expiries outright.
+    const expiryTimestamp = Number(expiresAt);
+    if (
+      !Number.isFinite(expiryTimestamp) ||
+      Date.now() > expiryTimestamp ||
+      expiryTimestamp - Date.now() > 10 * 60 * 1000 + 60_000
+    ) {
       return NextResponse.json({ error: 'انتهت صلاحية رمز التحقق، يرجى طلب رمز جديد' }, { status: 400 });
     }
 
@@ -45,26 +61,18 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'خطأ في إعدادات الأمان بالخادم' }, { status: 500 });
     }
 
-    // Recompute expected hash
-    const expectedData = `${email.toLowerCase().trim()}:${String(otp).trim()}:${expiresAt}`;
-    const expectedHash = crypto.createHmac('sha256', otpSecret).update(expectedData).digest('hex');
+    // Recompute the expected hash and compare in constant time.
+    const expectedHash = computeOtpHash(normalizedEmail, normalizedOtp, expiryTimestamp, otpSecret);
 
-    // Timing-safe comparison to prevent timing attacks
-    const hashBuffer = Buffer.from(String(hash), 'hex');
-    const expectedBuffer = Buffer.from(expectedHash, 'hex');
-
-    if (
-      hashBuffer.length !== expectedBuffer.length ||
-      !crypto.timingSafeEqual(hashBuffer, expectedBuffer)
-    ) {
+    if (!timingSafeHexEqual(hash, expectedHash)) {
       return NextResponse.json({ error: 'رمز التحقق غير صحيح، يرجى التأكد وإعادة المحاولة' }, { status: 400 });
     }
 
-    // Generate signed verification token valid for signup completion
-    const verificationToken = crypto
-      .createHmac('sha256', otpSecret)
-      .update(`${email.toLowerCase().trim()}:verified:${expiresAt}`)
-      .digest('hex');
+    // Signed verification token for signup completion. It is only
+    // meaningful because the signup flow re-checks it server-side
+    // (see /api/auth/otp/verify-token); never trust the client-side
+    // isEmailVerified flag on its own.
+    const verificationToken = computeVerificationToken(normalizedEmail, expiryTimestamp, otpSecret);
 
     // Reset rate limit counter upon successful verification
     resetIpRateLimit(clientIp, 'otp-verify');

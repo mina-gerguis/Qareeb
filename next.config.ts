@@ -43,10 +43,26 @@ const nextConfig: NextConfig = {
   },
   images: {
     formats: ["image/avif", "image/webp"],
+    // SECURITY FIX: the previous hostname: "**" let the Image
+    // Optimization API fetch and re-serve an image from ANY host, at
+    // the project's cost. Only the hosts actually used are allowed:
+    // Unsplash (cover images), the project's Supabase Storage bucket
+    // (user uploads/avatars), and OpenStreetMap tiles.
     remotePatterns: [
       {
         protocol: "https",
-        hostname: "**",
+        hostname: "images.unsplash.com",
+        pathname: "/**",
+      },
+      {
+        protocol: "https",
+        hostname: "*.supabase.co",
+        pathname: "/storage/v1/object/public/**",
+      },
+      {
+        protocol: "https",
+        hostname: "tile.openstreetmap.org",
+        pathname: "/**",
       },
     ],
   },

@@ -927,10 +927,22 @@ export function useAdminPlaces() {
     }
   };
 
+  const fetchExtractLocation = async (url: string) => {
+    // /api/extract-location is admin-only; send the Supabase session
+    // token so the server can verify the caller is an admin. Without a
+    // session the endpoint returns 401 and coordinates stay unset.
+    if (!supabase) return fetch(`/api/extract-location?url=${encodeURIComponent(url)}`);
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    return fetch(`/api/extract-location?url=${encodeURIComponent(url)}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    });
+  };
+
   const extractCoordinates = async (url: string) => {
     if (!url || !url.includes("maps")) return;
     try {
-      const res = await fetch(`/api/extract-location?url=${encodeURIComponent(url)}`);
+      const res = await fetchExtractLocation(url);
       if (res.ok) {
         const data = await res.json();
         if (data.latitude && data.longitude) {
@@ -946,7 +958,7 @@ export function useAdminPlaces() {
   const extractBranchCoordinates = async (url: string) => {
     if (!url || !url.includes("maps")) return;
     try {
-      const res = await fetch(`/api/extract-location?url=${encodeURIComponent(url)}`);
+      const res = await fetchExtractLocation(url);
       if (res.ok) {
         const data = await res.json();
         if (data.latitude && data.longitude) {

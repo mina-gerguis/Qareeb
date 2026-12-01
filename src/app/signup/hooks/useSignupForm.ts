@@ -202,10 +202,11 @@ export const useSignupForm = () => {
       setEmailOtpTimer(60);
       setEmailCodeDigits(Array(6).fill(""));
       setEmailOtp("");
-      if (data.devCode) {
-        setEmailOtpDevNotice(data.devCode);
-        setEmailOtpError("");
-      }
+      // The API never returns the OTP (see /api/auth/otp/send): in
+      // development it is only in the server logs. Do not accept a
+      // devCode from any response.
+      setEmailOtpDevNotice("");
+      setEmailOtpError("");
     } catch (err: any) {
       setEmailOtpError(err.message || "حدث خطأ أثناء إرسال الكود");
     } finally {
@@ -387,6 +388,39 @@ export const useSignupForm = () => {
       setError("يرجى التأكد من استيفاء جميع شروط كلمة المرور.");
       return;
     }
+    // Email verification must be re-checked server-side here, not just
+    // trusted from client state: isEmailVerified is browser state and
+    // the verification token expires with the original OTP. If either
+    // is missing/expired, send the user back to step 1.
+    if (!isEmailVerified || !emailVerificationToken || !emailOtpExpiresAt) {
+      setError("يرجى تأكيد البريد الإلكتروني أولاً قبل إنشاء الحساب.");
+      setStep(1);
+      return;
+    }
+    try {
+      const verifyRes = await fetch("/api/auth/otp/verify-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: formData.email.trim(),
+          verificationToken: emailVerificationToken,
+          expiresAt: emailOtpExpiresAt,
+        }),
+      });
+      const verifyData = await verifyRes.json().catch(() => ({}));
+      if (!verifyRes.ok || !verifyData.valid) {
+        setIsEmailVerified(false);
+        setEmailVerificationToken("");
+        setError(
+          verifyData.error || "انتهت صلاحية تأكيد البريد الإلكتروني، يرجى تأكيد البريد مجدداً.",
+        );
+        setStep(1);
+        return;
+      }
+    } catch {
+      setError("تعذر التحقق من تأكيد البريد الإلكتروني، يرجى المحاولة مجدداً.");
+      return;
+    }
     if (!supabase) {
       setError("لم يتم تكوين إعدادات قاعدة البيانات بعد.");
       return;
@@ -497,6 +531,13 @@ export const useSignupForm = () => {
   };
 
   const nextStep = () => {
+    // Step 1 (index 1) requires a verified email. The step's button is
+    // disabled until then, but the hook is the enforcement point for
+    // any other navigation path; the final submit re-checks server-side.
+    if (step === 1 && !isEmailVerified) {
+      setError("يرجى تأكيد البريد الإلكتروني أولاً.");
+      return;
+    }
     setError("");
     setStep((prev) => prev + 1);
   };
